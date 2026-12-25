@@ -1,6 +1,8 @@
 """What the clean-up tools must never touch, and what they report about the rest."""
 
+import json
 import re
+from pathlib import Path
 
 import pytest
 import requests
@@ -141,7 +143,7 @@ def server(fake_api, monkeypatch):
 
     def delete_files(uris):
         fake_api.storage.gone |= set(uris)
-        return {"files_deleted": len(uris), "files_left": [], "files_left_count": 0}
+        return {"files_deleted": len(uris), "files_left": []}
 
     fake_api.on("tasks.get_all_ex", get_tasks)
     fake_api.on("models.get_all_ex", get_models)
@@ -387,7 +389,6 @@ def test_artifact_whose_file_stays_keeps_its_entry(server, monkeypatch):
         lambda _uris: {
             "files_deleted": 1,
             "files_left": [{"uri": path_of(1, "artifacts/b"), "error": "denied"}],
-            "files_left_count": 1,
         },
     )
     plan = cleanup.plan_delete_artifacts(task_id(1), ["a", "b"])
@@ -569,7 +570,7 @@ def test_files_on_someones_disk_are_never_deleted(tmp_path):
     result = cleanup.delete_files([mine.as_uri(), str(mine)])
     assert mine.exists()
     assert result["files_deleted"] == 0
-    assert result["files_left_count"] == 2
+    assert len(result["files_left"]) == 2
 
 
 @pytest.mark.parametrize("files", FILES)
@@ -680,7 +681,7 @@ def test_a_storage_that_does_not_answer_is_tried_once(monkeypatch):
     monkeypatch.setattr(cleanup, "_delete_http", never)
     result = cleanup.delete_files([f"http://files/{n}" for n in range(20)])
     assert len(tried) == 1
-    assert result["files_left_count"] == 20
+    assert len(result["files_left"]) == 20
 
 
 def shared_file(server):
@@ -779,3 +780,57 @@ def test_a_model_that_was_trained_further_in_place(server, files):
     assert plan["models_deleted"] == 0
     assert carry_out(plan)["models_kept"] == ["model 1"]
     assert server.storage.gone == set()
+
+
+def refuse_all(uris):
+    """Storage that deletes nothing."""
+    return {"files_deleted": 0, "files_left": [{"uri": u, "error": "denied"} for u in uris]}
+
+
+def test_no_artifact_entry_is_lost_when_many_files_stay(server, monkeypatch):
+    """The list in the answer is cut, but the decision needs all of it."""
+    names = [f"a{n}" for n in range(60)]
+    server.tasks = [task(1, artifacts=[artifact(n) for n in names])]
+    monkeypatch.setattr(cleanup, "delete_files", refuse_all)
+    result = carry_out(cleanup.plan_delete_artifacts(task_id(1), names))
+    assert result["removed"] == []
+    assert server.sent("tasks.edit") == []
+    assert (len(result["files_left"]), result["files_left_count"]) == (50, 60)
+
+
+@pytest.mark.parametrize(("files", "key"), [("client", "files_left"), ("keep", "files_kept")])
+def test_every_address_that_stays_behind_is_recorded(server, monkeypatch, files, key):
+    """The experiments are gone, so a cut list would orphan the rest."""
+    server.tasks = [task(1, artifacts=[artifact(f"a{n}") for n in range(60)])]
+    monkeypatch.setattr(cleanup, "delete_files", refuse_all)
+    result = carry_out(cleanup.plan_delete_experiments(task_ids=[task_id(1)], files=files))
+    assert len(result[key]) == 50
+    saved = json.loads(Path(result[f"{key}_complete_list"]).read_text(encoding="utf-8"))
+    assert len(saved) == result[f"{key}_count"] == 60
+
+
+def test_merge_that_stops_while_moving_archived_items_says_so(fake_api):
+    """Afterwards nothing tells which project an experiment came from."""
+    ids = {"Old": "1" * 32, "New": "2" * 32}
+
+    def projects(**query):
+        wanted = [n for n in ids if query.get("name") == f"^{n}$"]
+        return {"projects": [{"id": ids[n], "name": n} for n in wanted]}
+
+    def tasks(**query):
+        size = query["page_size"]
+        found = [{"id": task_id(n)} for n in range(150)] if size > 1 else []
+        return {"tasks": found}
+
+    def move(ids, **_payload):
+        if len(ids) < 100:
+            raise ToolError("tasks.move failed")
+        return {}
+
+    fake_api.on("projects.get_all_ex", projects)
+    fake_api.on("projects.validate_delete", {})
+    fake_api.on("tasks.get_all_ex", tasks)
+    fake_api.on("models.get_all_ex", {"models": []})
+    fake_api.on("tasks.move", move)
+    with pytest.raises(ToolError, match="100 archived items were moved"):
+        carry_out(cleanup.plan_merge_projects("Old", "New"))

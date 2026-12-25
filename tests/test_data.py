@@ -1,7 +1,9 @@
 """Datasets, artifacts and models, without a server."""
 
 import json
+import os
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -352,3 +354,58 @@ def test_upload_does_not_replace_the_file_of_a_model(fake_api, storage):
     with pytest.raises(ToolError, match="detector"):
         data.upload_artifact(TASK, "best", content="new", overwrite=True)
     assert not storage
+
+
+def test_only_files_that_an_experiment_wrote_are_read_from_this_machine(fake_api, tmp_path: Path):
+    """A shared server must not be able to point the assistant at a private file."""
+    private = tmp_path / "history.txt"
+    private.write_text("private")
+    written = tmp_path / f"train.{TASK}" / "artifacts" / "log.txt"
+    written.parent.mkdir(parents=True)
+    written.write_text("loss 0.1")
+    detour = f"{written.parent.parent}/../history.txt"
+    for uri in (private.as_uri(), str(private), detour):
+        serve(fake_api, task(artifacts=[{"key": "x", "type": "string", "uri": uri}]))
+        with pytest.raises(ToolError, match="outside the folder of an experiment"):
+            data.download_artifact(TASK, "x")
+    serve(fake_api, task(artifacts=[{"key": "x", "type": "string", "uri": f"file://{written}"}]))
+    assert data.download_artifact(TASK, "x")["preview"] == "loss 0.1"
+
+
+@pytest.mark.usefixtures("storage")
+def test_folder_with_a_very_old_file_is_uploaded(fake_api, tmp_path: Path):
+    """Reproducible builds date their files 1970, which a zip file cannot hold."""
+    (tmp_path / "in").mkdir()
+    old = tmp_path / "in" / "old.txt"
+    old.write_text("x")
+    os.utime(old, (0, 0))
+    serve(fake_api, task())
+    assert data.upload_artifact(TASK, "a", path=str(tmp_path / "in"))["files"] == 1
+
+
+@pytest.mark.usefixtures("storage")
+def test_replacing_an_artifact_names_the_file_it_leaves_behind(fake_api, tmp_path: Path):
+    """The entry was the only record of the old address."""
+    new = tmp_path / "v2.pt"
+    new.write_text("x")
+    serve(fake_api, task(artifacts=[{"key": "weights", "uri": "s3://b/v1.pt"}]))
+    result = data.upload_artifact(TASK, "weights", path=str(new), overwrite=True)
+    assert result["previous_file"] == "s3://b/v1.pt"
+
+
+def test_a_finished_dataset_is_not_reported_as_a_failure(
+    fake_api, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """Trying again would upload everything a second time."""
+
+    def nothing(*_args: object, **_kwargs: object) -> None:
+        pass
+
+    made = SimpleNamespace(id=TASK, add_files=nothing, upload=nothing, finalize=nothing)
+    monkeypatch.setattr(data, "_new_dataset", lambda *_args, **_kwargs: made)
+    serve(fake_api, task())
+    fake_api.on("tasks.get_all_ex", ToolError("connection lost"))
+    (tmp_path / "x.txt").write_text("x")
+    result = data.create_dataset("images", "team/vision", [str(tmp_path / "x.txt")])
+    assert result["id"] == TASK
+    assert "do not repeat" in result["warning"]

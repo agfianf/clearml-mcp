@@ -1,11 +1,14 @@
 """Tools that delete. Each one previews first; apply_destructive_plan does the work."""
 
+import json
 import re
 import time
+import uuid
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from graphlib import CycleError, TopologicalSorter
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import requests
@@ -37,6 +40,8 @@ ALLOW_HELP = "Safeguards to lift, only with explicit ids and only when the user 
 MAX_ROWS = 100_000
 SLOW_SECONDS = 4.0
 MAX_REPORTED = 50
+# Complete lists of files that stayed behind, kept because the experiments that knew the addresses are gone.
+LISTS_FOLDER = Path.home() / ".clearml-mcp"
 # Levels below the source that projects.merge renames. Deeper ones keep the name of the deleted project.
 MERGE_LEVELS = 2
 LINKED = "it was only linked, no experiment wrote it"
@@ -79,8 +84,23 @@ def _delete_http(uri: str) -> bool:
     return response.ok
 
 
+def _listed(key: str, rows: Sequence[Any]) -> dict[str, Any]:
+    """Show the first rows and their number. A list that has to be cut is saved whole on this machine."""
+    result: dict[str, Any] = {key: rows[:MAX_REPORTED], f"{key}_count": len(rows)}
+    if len(rows) <= MAX_REPORTED:
+        return result
+    target = LISTS_FOLDER / f"{key}-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}.json"
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(rows, indent=2, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        # Long, but these addresses are recorded nowhere else.
+        return result | {key: rows}
+    return result | {f"{key}_complete_list": str(target)}
+
+
 def delete_files(uris: list[str]) -> dict[str, Any]:
-    """Delete files with the credentials on this machine and report each one that is still there."""
+    """Delete files with the credentials on this machine and return every one that is still there."""
     left = []
     unreachable: set[str] = set()
     for uri in uris:
@@ -110,8 +130,7 @@ def delete_files(uris: list[str]) -> dict[str, Any]:
             left.append({"uri": uri, "error": problem})
     return {
         "files_deleted": len(uris) - len(left),
-        "files_left": left[:MAX_REPORTED],
-        "files_left_count": len(left),
+        "files_left": left,
     }
 
 
@@ -218,10 +237,8 @@ def _delete_unshared(uris: Iterable[str], staying: Iterable[str] = ()) -> dict[s
         # The entries are gone already, so this answer is the only place where the addresses can still be found.
         return {
             "files_deleted": 0,
-            "files_left": [{"uri": u, "error": "not tried"} for u in every[:MAX_REPORTED]],
-            "files_left_count": len(every),
             "files_problem": f"Could not check which files are still in use, so none was deleted: {e}",
-        }
+        } | _listed("files_left", [{"uri": u, "error": "not tried"} for u in every])
     spared = {}
     for uri in every:
         owner = _folder_owner(uri)
@@ -232,11 +249,9 @@ def _delete_unshared(uris: Iterable[str], staying: Iterable[str] = ()) -> dict[s
         elif uri not in wanted:
             spared[uri] = f"not listed as going in the preview, experiment {owner} wrote it"
     result = delete_files([u for u in every if u not in spared])
+    result |= _listed("files_left", result["files_left"])
     if spared:
-        result["files_spared"] = [
-            {"uri": u, "why": why} for u, why in list(spared.items())[:MAX_REPORTED]
-        ]
-        result["files_spared_count"] = len(spared)
+        result |= _listed("files_spared", [{"uri": u, "why": why} for u, why in spared.items()])
     return result
 
 
@@ -282,8 +297,7 @@ def _files_result(files: Files, uris: list[str], staying: Iterable[str] = ()) ->
             "files_handed_to_server": len(uris),
             "note": "The server deletes the files in the background and does not report back. Files in S3, MinIO, Azure or GCS stay when the server has no credentials for them.",
         }
-    kept = sorted({*uris, *staying})
-    return {"files_kept": kept[:MAX_REPORTED], "files_kept_count": len(kept)}
+    return _listed("files_kept", sorted({*uris, *staying}))
 
 
 def _artifact_size(tasks: list[dict[str, Any]]) -> int:
@@ -572,7 +586,7 @@ def _removal(
             result["skipped"] = group_skipped(changed + blocked)
         if where == "client" and (at_risk := sorted(now.files_going(not_done))):
             # The server may still finish a call that timed out, and then nothing else knows these addresses.
-            result["files_of_failed"] = at_risk[:MAX_REPORTED]
+            result |= _listed("files_of_failed", at_risk)
         return result | _files_result(where, sorted(going_now), staying_now)
 
     report: dict[str, Any] = {
@@ -707,6 +721,7 @@ def plan_delete_artifacts(
             )
             left = {item["uri"] for item in result["files_left"]}
             same -= {n for n, u in uris.items() if u in left}
+            result |= _listed("files_left", result["files_left"])
             if spared:
                 result["files_spared"] = [{"uri": u, "why": why} for u, why in spared.items()]
         # tasks.delete_artifacts refuses finished experiments, so the list is written back without the removed ones.
@@ -967,20 +982,20 @@ def plan_merge_projects(
         require_mergeable()
         # The server's merge leaves archived items behind, pointing at a project that no longer exists, so they go first.
         moved = 0
-        for entity in ("tasks", "models"):
-            archived = api.fetch_all(
-                f"{entity}.get_all_ex",
-                entity,
-                MAX_ROWS,
-                project=[src["id"]],
-                system_tags=["archived"],
-                only_fields=["id"],
-                search_hidden=True,
-            )
-            for batch in api.chunks([item["id"] for item in archived]):
-                api.call(f"{entity}.move", ids=batch, project=dst["id"])
-                moved += len(batch)
         try:
+            for entity in ("tasks", "models"):
+                archived = api.fetch_all(
+                    f"{entity}.get_all_ex",
+                    entity,
+                    MAX_ROWS,
+                    project=[src["id"]],
+                    system_tags=["archived"],
+                    only_fields=["id"],
+                    search_hidden=True,
+                )
+                for batch in api.chunks([item["id"] for item in archived]):
+                    api.call(f"{entity}.move", ids=batch, project=dst["id"])
+                    moved += len(batch)
             data = api.call("projects.merge", project=src["id"], destination_project=dst["id"])
         except ToolError as e:
             raise ToolError(

@@ -12,7 +12,6 @@ from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Annotated, Any
-from urllib.parse import urlparse
 
 from clearml import Dataset, StorageManager
 from clearml.backend_api import Session
@@ -34,6 +33,9 @@ MAX_NAMED = 10
 HASH_BLOCK = 1 << 20
 
 HIDDEN = "/.datasets/"
+REMOTE = ("http://", "https://", "s3://", "gs://", "azure://")
+# The SDK stores what an experiment writes below "<name>.<experiment id>/".
+EXPERIMENT_FOLDER = re.compile(r"\.[0-9a-f]{32}/")
 EDITABLE = ("created", "queued", "in_progress")
 FINISHED = ("completed", "stopped", "failed")
 FINAL = ("completed", "published")
@@ -101,6 +103,24 @@ def _is_secret(path: Path) -> bool:
         ):
             return True
     return False
+
+
+def _require_harmless(name: str, uri: str) -> None:
+    """Refuse an artifact address on this machine, unless an experiment wrote the file.
+
+    Whoever writes an artifact chooses its address, so it could name any private file here.
+    """
+    if uri.lower().startswith(REMOTE):
+        return
+    path = Path(uri.removeprefix("file://"))
+    if _is_secret(path):
+        raise ToolError(
+            f"Refused: artifact {name!r} points at a local file that looks like a secret: {uri}"
+        )
+    if not EXPERIMENT_FOLDER.search(path.resolve().as_posix()):
+        raise ToolError(
+            f"Refused: artifact {name!r} points at a file on this machine outside the folder of an experiment: {uri}. The user can open it there if they trust it"
+        )
 
 
 def _some(values: Iterable[str]) -> str:
@@ -557,9 +577,16 @@ def create_dataset(
     if not finalize:
         _stop_reporting(dataset)
 
-    task = api.get_tasks(
-        [dataset.id], ["name", "status", "tags", "created", "runtime", "project.name"]
-    )[0]
+    try:
+        task = api.get_tasks(
+            [dataset.id], ["name", "status", "tags", "created", "runtime", "project.name"]
+        )[0]
+    except ToolError as e:
+        return {
+            "id": dataset.id,
+            "name": name,
+            "warning": f"The upload is complete, do not repeat it. Only reading the result back failed: {e}",
+        }
     runtime = task.get("runtime") or {}
     # Files that a parent already has with the same content are not uploaded again.
     uploaded = [entry for entry in dataset.file_entries if entry.parent_dataset_id == dataset.id]
@@ -731,9 +758,8 @@ def upload_artifact(
         raise ToolError(
             f"The experiment is {task['status']} and cannot be changed. Attach the artifact to another experiment, or clone this one"
         )
-    if not overwrite and any(
-        a["key"] == name for a in (task.get("execution") or {}).get("artifacts") or []
-    ):
+    replaced = [a for a in (task.get("execution") or {}).get("artifacts") or [] if a["key"] == name]
+    if replaced and not overwrite:
         raise ToolError(
             f"The experiment already has an artifact named {name!r}. Choose another name, or set overwrite=true to replace it"
         )
@@ -753,7 +779,9 @@ def upload_artifact(
                 local, kind, preview = source, "custom", f"{source.name} - {total} bytes"
             else:
                 local, kind = Path(temp) / f"{source.name or 'folder'}.zip", "archive"
-                with zipfile.ZipFile(local, "w", zipfile.ZIP_DEFLATED) as archive:
+                with zipfile.ZipFile(
+                    local, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False
+                ) as archive:
                     for file, inside in files:
                         archive.write(file, inside)
                 preview = "\n".join(
@@ -781,7 +809,7 @@ def upload_artifact(
             raise ToolError(
                 f"The file was uploaded to {artifact['uri']} but the experiment did not accept it: {e}"
             ) from e
-    return {
+    result: dict[str, Any] = {
         "task_id": task_id,
         "name": name,
         "url": artifact["uri"],
@@ -791,6 +819,12 @@ def upload_artifact(
         "status": task["status"],
         "task_url": api.task_url(task_id, project_id),
     }
+    if old := [a["uri"] for a in replaced if a.get("uri") and a["uri"] != artifact["uri"]]:
+        result["previous_file"] = redact(old[0])
+        result["note"] = (
+            "The previous file has another address and stays in storage. This experiment no longer points at it"
+        )
+    return result
 
 
 def _preview(path: Path, content_type: str) -> str | None:
@@ -827,13 +861,7 @@ def download_artifact(
         raise ToolError(
             f"No artifact named {name!r}. This experiment has: {_some(sorted(artifacts)) or 'none'}"
         )
-    # Such an address is a file on this machine, chosen by whoever wrote the artifact, so it could name a private key.
-    if urlparse(artifact.get("uri") or "").scheme in ("", "file") and _is_secret(
-        Path(urlparse(artifact.get("uri") or "").path)
-    ):
-        raise ToolError(
-            f"Refused: artifact {name!r} points at a local file that looks like a secret: {artifact.get('uri')}"
-        )
+    _require_harmless(name, artifact.get("uri") or "")
     path, matches = _fetch(artifact, extract=artifact.get("type") == "archive")
     result: dict[str, Any] = {
         "task_id": task_id,

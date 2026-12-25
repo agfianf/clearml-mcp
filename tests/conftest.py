@@ -1,12 +1,13 @@
 """Shared fixtures: a fake ClearML API so that unit tests never touch a server."""
 
 from collections.abc import Callable
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from clearml_mcp import api
+from clearml_mcp import api, cleanup
 
 
 class FakeApi:
@@ -48,3 +49,11 @@ def fake_api(monkeypatch: pytest.MonkeyPatch) -> FakeApi:
     monkeypatch.setattr(api, "get_session", lambda: SimpleNamespace(host="http://user:pw@api"))
     monkeypatch.setattr(api, "task_url", lambda task_id, _project: f"http://web/{task_id}")
     return fake
+
+
+@pytest.fixture(autouse=True)
+def lists_folder(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """Keep saved file lists out of the home folder of the developer."""
+    folder = tmp_path / "lists"
+    monkeypatch.setattr(cleanup, "LISTS_FOLDER", folder)
+    return folder
