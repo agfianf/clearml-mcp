@@ -19,22 +19,26 @@ Main CI workflow: [.github/workflows/ci.yml](mdc:.github/workflows/ci.yml)
 - **Ty type checking** (non-blocking warnings, informational)
 
 #### 2. **Test Job** (`test`)
-- **Matrix testing**: Ubuntu/macOS/Windows × Python 3.10-3.13
+- **Matrix testing**: Ubuntu/macOS/Windows × Python 3.11-3.14
 - **pytest** with verbose output and color
 - **Coverage reporting** with 65% minimum threshold
 - **Parallel execution** across all combinations
 
-#### 3. **Pre-commit Job** (`pre-commit`)
+#### 3. **Integration Job** (`integration`)
+- **Real ClearML server** from `tests/integration/docker-compose.yml`, on Ubuntu only
+- Runs `uv run pytest -m integration tests` and prints the server logs on failure
+
+#### 4. **Pre-commit Job** (`pre-commit`)
 - **All pre-commit hooks** including basic checks, YAML/TOML/JSON validation
 - **Ruff integration** for consistent linting and formatting
 - **End-of-file fixing** and **trailing whitespace removal**
 
-#### 4. **Build Job** (`build`)
+#### 5. **Build Job** (`build`)
 - **UV build** for wheel and source distribution
 - **Twine check** for package validation
 - **Artifact upload** for deployment readiness
 
-#### 5. **Install-test Job** (`install-test`)
+#### 6. **Install-test Job** (`install-test`)
 - **Cross-platform wheel installation** testing
 - **CLI entry point verification** across all platforms
 - **Import testing** to ensure package integrity
@@ -55,7 +59,7 @@ This project uses **UV exclusively** for:
 ## Quality Standards
 - **Test Coverage**: 65% minimum (currently 69%)
 - **Platform Support**: Ubuntu, macOS, Windows
-- **Python Support**: 3.10, 3.11, 3.12, 3.13
+- **Python Support**: 3.11, 3.12, 3.13, 3.14
 - **Code Quality**: Ruff with file-level ignores for appropriate flexibility
 - **Type Safety**: Ty checking with informational warnings
 

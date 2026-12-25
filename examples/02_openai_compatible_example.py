@@ -1,8 +1,16 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#     "smolagents[openai,mcp]>=1.26.2",
+#     "rich>=15.0.0",
+#     "python-dotenv>=1.2.4",
+# ]
+# ///
 """
 ClearML Analysis Agent using Smolagents with Gemini via OpenAI-compatible API
 
-This example demonstrates using Gemini 2.0 Flash through the OpenAI-compatible API
+This example demonstrates using Gemini Flash through the OpenAI-compatible API
 with smolagents and our ClearML MCP server for intelligent experiment analysis.
 
 Requirements:
@@ -13,8 +21,11 @@ Requirements:
 """
 
 import os
+from pathlib import Path
 
 from mcp import StdioServerParameters
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 # Load environment variables from .env file
 try:
@@ -35,20 +46,19 @@ try:
     from rich.progress import Progress, SpinnerColumn, TextColumn
     from smolagents import CodeAgent, MCPClient, OpenAIServerModel
 except ImportError:
-    print("❌ Required packages not found. Install with:")
-    print("   uv sync --group examples")
-    print("   or")
-    print("   pip install 'smolagents[openai,mcp]' rich")
+    print(
+        "❌ Required packages not found. Run this file with: uv run examples/02_openai_compatible_example.py"
+    )
     raise
 
 console = Console()
 
 
 def create_clearml_analysis_agent():
-    """Create a ClearML analysis agent using Gemini 2.0 Flash via OpenAI API."""
+    """Create a ClearML analysis agent using Gemini Flash via OpenAI API."""
     # Initialize Gemini model via OpenAI-compatible API
     model = OpenAIServerModel(
-        model_id="gemini-2.0-flash",
+        model_id="gemini-3.8-flash",
         # Google Gemini OpenAI-compatible API base URL
         api_base="https://generativelanguage.googleapis.com/v1beta/openai/",
         api_key=GEMINI_API_KEY,
@@ -56,11 +66,11 @@ def create_clearml_analysis_agent():
     )
 
     # Configure ClearML MCP server parameters
-    # Use local installation since we haven't published to PyPI yet
+    # Run the server from this checkout, in read mode so the agent cannot change anything
     clearml_server_params = StdioServerParameters(
-        command="python",
-        args=["-m", "clearml_mcp.clearml_mcp"],
-        env=os.environ,  # Pass through environment variables
+        command="uv",
+        args=["run", "--project", str(REPO_ROOT), "clearml-mcp"],
+        env={**os.environ, "CLEARML_MCP_MODE": "read"},
     )
 
     return model, clearml_server_params
@@ -71,7 +81,7 @@ def demonstrate_clearml_analysis():
     console.print(
         Panel.fit(
             "[bold blue]🚀 ClearML Analysis Agent[/bold blue]\n"
-            "[dim]Powered by Smolagents + Gemini 2.0 Flash + ClearML MCP[/dim]",
+            "[dim]Powered by Smolagents + Gemini Flash + ClearML MCP[/dim]",
             border_style="blue",
         )
     )
@@ -280,14 +290,14 @@ def main():
     console.print(
         Panel.fit(
             "[bold blue]🔬 ClearML Analysis Agent[/bold blue]\n"
-            "[dim]Powered by Smolagents + Gemini 2.0 Flash + ClearML MCP[/dim]",
+            "[dim]Powered by Smolagents + Gemini Flash + ClearML MCP[/dim]",
             border_style="blue",
         )
     )
 
     console.print("\n[bold]Prerequisites Check:[/bold]")
     console.print("✅ ClearML configured with ~/.clearml.conf")
-    console.print("✅ clearml-mcp server available (uvx clearml-mcp)")
+    console.print("✅ clearml-mcp server run from this checkout, in read mode")
     console.print("✅ smolagents with OpenAI/MCP support installed")
     console.print("✅ Google Gemini API key configured")
     console.print()
@@ -321,9 +331,9 @@ def main():
                 f"{e!s}\n\n"
                 f"[bold]Troubleshooting:[/bold]\n"
                 f"1. Ensure ClearML is configured: [cyan]clearml-init[/cyan]\n"
-                f"2. Test MCP server: [cyan]uvx clearml-mcp[/cyan]\n"
+                f"2. Test MCP server: [cyan]uv run clearml-mcp[/cyan]\n"
                 f"3. Check Gemini API key is valid\n"
-                f"4. Install dependencies: [cyan]uv sync --group examples[/cyan]",
+                f"4. Run this file with: [cyan]uv run examples/02_openai_compatible_example.py[/cyan]",
                 border_style="red",
                 padding=(1, 2),
             )

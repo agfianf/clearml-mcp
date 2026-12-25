@@ -32,7 +32,7 @@ Request features on the [Issue Tracker].
 
 ## How to set up your development environment
 
-You need Python 3.12+ and [uv](https://docs.astral.sh/uv/):
+You need Python 3.11+ and [uv](https://docs.astral.sh/uv/):
 
 Create a new virtual enviroment:
 
@@ -72,6 +72,13 @@ $ task tests
 
 Unit tests are located in the _tests_ directory,
 and are written using the [pytest](https://pytest.readthedocs.io/) testing framework.
+
+Integration tests are in _tests/integration_ and are skipped by default. They need Docker and create and delete data, so they only run against the throwaway local server:
+
+```
+$ docker compose -f tests/integration/docker-compose.yml up -d
+$ uv run pytest -m integration tests
+```
 
 ## How to submit changes
 

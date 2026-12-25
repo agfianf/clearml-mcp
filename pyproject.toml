@@ -1,48 +1,46 @@
 
 [project]
 name = "clearml-mcp"
-version = "0.1.0"
-description = "lightweight MCP server that interacts with the ClearML API"
+version = "0.4.0"
+description = "MCP server to read, run, organise and clean up ClearML experiments"
 authors = [{ name = "Prass, The Nomadic Coder", email = "me@prassanna.io" }]
 readme = "README.md"
 license = {file = "LICENSE"}
 keywords = ["python"]
-requires-python = ">=3.10,<4"
+requires-python = ">=3.11,<4"
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Programming Language :: Python",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Typing :: Typed",
 ]
 dependencies = [
-    "fastmcp>=0.1.0",
-    "clearml>=1.16.0",
-    "pydantic>=2.0.0"
+    "fastmcp>=4.2.11,<5",
+    "clearml[s3]>=2.4.2,<3",
+    "pydantic>=2.14.4,<3",
 ]
+
+[project.optional-dependencies]
+azure = ["clearml[azure]"]
+gs = ["clearml[gs]"]
 
 [dependency-groups]
 dev = [
-    "ty>=0.0.1a11",
-
-    "pytest>=8.4.1",
-    "pytest-asyncio>=0.23.0",
-    "coverage>=7.8.2",
-    "ruff>=0.12.0",
+    "ty>=1.5.0",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "coverage>=7.18.0",
+    "ruff>=0.17.8",
     "taskipy>=1.14.1",
     "portray>=1.8.0",
-    "legacy-cgi>=2.6.3",
-    "setuptools>=80.9.0",
-    "pre-commit>=4.2.0",
-    "twine>=6.0.0",
-]
-examples = [
-    "smolagents[openai,mcp]>=1.20.0",
-    "rich>=10.0.0",
-    "python-dotenv>=0.21.0",
+    "legacy-cgi>=2.6.4",
+    "setuptools>=84.2.1",
+    "pre-commit>=4.7.0",
+    "twine>=7.0.0",
 ]
 
 [project.scripts]
@@ -72,21 +70,22 @@ publish = { cmd = "portray on_github_pages", help = "Publish documentation on Gi
 tests = { cmd = "pytest --verbose --color=yes tests", help = "Run all tests using pytest" }
 coverage = { cmd = "coverage run -m pytest tests && coverage report", help = "Generate coverage report" }
 run = { cmd = "uv run ./src/clearml_mcp/clearml_mcp.py", help = "Run main application" }
-consolidated-debug = { cmd = "uv run --group examples examples/consolidated_debugger.py", help = "Run complete ML debugging analysis (recommended)" }
-demo = { cmd = "DEMO_MODE=1 uv run --group examples examples/consolidated_debugger.py", help = "Run optimized demo for screen recording" }
-example-simple = { cmd = "uv run --group examples examples/01_simple_example.py", help = "Basic MCP + smolagents integration" }
-example = { cmd = "uv run --group examples examples/02_openai_compatible_example.py", help = "Gemini via OpenAI API example" }
-find-experiments = { cmd = "uv run --group examples examples/03_find_real_experiments.py", help = "Discover real experiments in ClearML" }
-quick-scalar = { cmd = "uv run --group examples examples/04_quick_scalar_demo.py", help = "Quick scalar convergence analysis" }
+consolidated-debug = { cmd = "uv run examples/consolidated_debugger.py", help = "Run complete ML debugging analysis (recommended)" }
+demo = { cmd = "DEMO_MODE=1 uv run examples/consolidated_debugger.py", help = "Run optimized demo for screen recording" }
+example-simple = { cmd = "uv run examples/01_simple_example.py", help = "Basic MCP + smolagents integration" }
+example = { cmd = "uv run examples/02_openai_compatible_example.py", help = "Gemini via OpenAI API example" }
+find-experiments = { cmd = "uv run examples/03_find_real_experiments.py", help = "Discover real experiments in ClearML" }
+quick-scalar = { cmd = "uv run examples/04_quick_scalar_demo.py", help = "Quick scalar convergence analysis" }
 
 [tool.ruff]
 line-length = 100
 indent-width = 4
 format.indent-style = "space"
-target-version = "py313"
+target-version = "py311"
 src = ["src", "tests"]
 
 [tool.ruff.lint]
+mccabe.max-complexity = 15
 pydocstyle.convention = "google"
 fixable = ["ALL"]
 select = ["ALL"]
@@ -107,6 +106,8 @@ ignore = [
     "RUF013", # PEP 484 prohibits implicit Optional - global consistency
     "W293", # blank line contains whitespace - should be handled by formatter
     "INP001", # implicit namespace package - we use implicit packages intentionally
+    "E501", # line-too-long - prose in docstrings and descriptions is never hard-wrapped, the formatter still wraps code
+    "W505", # doc-line-too-long - same reason
     # Docstring formatting - global consistency
     "D203", # incorrect-blank-line-before-class
     "D205", # line-between-summary-and-description
@@ -119,6 +120,9 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 # Test files
 "tests/**/*.py" = [
+    "ANN003", # missing type annotation for keyword arguments
+    "FBT002", # boolean default value (test builders)
+    "PLR0913", # too many arguments (test builders)
     "S101", # use of assert (required in tests)
     "ANN001", # missing type annotation for function argument
     "ANN201", # missing return type annotation
@@ -153,6 +157,15 @@ ignore = [
     "B007", # loop control variable not used within loop body
 ]
 
+# Tool modules: a tool's parameters are its interface, so many arguments are expected
+"src/clearml_mcp/*.py" = [
+    "PLR0913", # too many arguments
+    "PLR0917", # too many positional arguments
+    "FBT001", # boolean parameter - MCP clients always pass arguments by name
+    "FBT002", # boolean default - same reason
+    "A002", # parameter shadowing a builtin - parameter names are what the agent reads
+]
+
 # Main source files - specific violations
 "src/clearml_mcp/clearml_mcp.py" = [
     "C901", # function is too complex (compare_tasks function)
@@ -163,8 +176,9 @@ ignore = [
 ]
 
 [tool.ty]
-src.root = "./src"
+environment.root = ["./src"]
 environment.python = "./.venv"
+src.exclude = ["examples"] # they run in their own environments, see their inline metadata
 terminal.output-format = "concise"
 
 [tool.coverage.report]
@@ -184,3 +198,11 @@ site_name = "clearml-mcp"
 name = "material"
 custom_dir = "docs"
 palette = {scheme= "slate", primary="deep purple", accent="purple"}
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = ["ignore::DeprecationWarning:clearml.*", "ignore::DeprecationWarning:pyparsing.*"]
+testpaths = ["tests"]
+addopts = "-m 'not integration'"
+markers = ["integration: needs the local ClearML server from tests/integration/docker-compose.yml"]

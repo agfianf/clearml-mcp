@@ -1,456 +1,364 @@
-"""ClearML MCP Server implementation."""
+"""Entry point of the server and the tools of version 0.3.0."""
 
 import re
-from typing import Any, cast
+from datetime import UTC, datetime
+from typing import Annotated, Any
 
-from clearml import Model, Task
-from fastmcp import FastMCP
+from clearml.utilities.proxy_object import naive_nested_from_flat_dictionary
+from pydantic import Field
 
-mcp = FastMCP("clearml-mcp")
+# Importing a module registers its tools on the shared server.
+from clearml_mcp import api, cleanup, data, experiments, insight, organize  # noqa: F401
+from clearml_mcp.server import READ, READ_ONLY, apply_mode, get_mode, mcp
 
+MAX_PROJECTS = 10_000
+MAX_COUNTED = 50_000
+TASK_FIELDS = ["id", "name", "status", "type", "comment", "created", "project.name", "tags"]
 
-def initialize_clearml_connection() -> None:
-    """Initialize and validate ClearML connection."""
-    try:
-        projects = Task.get_projects()
-        if not projects:
-            raise ValueError("No ClearML projects accessible - check your clearml.conf")
-    except Exception as e:
-        raise RuntimeError(f"Failed to initialize ClearML connection: {e!s}")
-
-
-# Fields fetched in the single bulk ``query_tasks`` call below. Requesting these
-# via ``additional_return_fields`` makes ClearML hydrate them server-side in one
-# paginated call (``tasks.get_all_ex`` with ``only_fields``), avoiding a per-task
-# ``Task.get_task`` round-trip (the N+1 problem fixed here, see issue #6).
-_TASK_FIELDS = ("id", "name", "status", "type", "comment", "created", "project", "tags")
+Limit = Annotated[int, Field(description="Most rows to return", ge=1, le=500)]
+Offset = Annotated[int, Field(description="Rows to skip, to read the next page", ge=0)]
+ProjectName = Annotated[str | None, Field(description="Exact project name or id")]
+Archived = Annotated[bool, Field(description="Also show archived experiments")]
 
 
-def _literal_ci_regex(query: str) -> str:
-    """Build a case-insensitive regex that matches ``query`` as a literal substring.
-
-    ClearML matches ``task_name`` and ``_any_`` patterns as regular expressions
-    server-side, so user input must be escaped to match literally (e.g. ``a.b``
-    matches the literal string, ``[`` does not error the query) and prefixed with
-    ``(?i)`` to preserve the case-insensitive behaviour callers expect.
-    """
-    return f"(?i){re.escape(query)}"
+def _contains(text: str) -> str:
+    """Regular expression for the literal text, ignoring case, because the server matches names as patterns."""
+    return f"(?i){re.escape(text)}"
 
 
-def _project_id_to_name(task_dicts: list[dict[str, Any]]) -> dict[str, str]:
-    """Build a project-id -> project-name map for the projects referenced by tasks.
+def _query(
+    project: str | None,
+    *,
+    include_archived: bool,
+    status: str | None = None,
+    tags: list[str] | None = None,
+    **conditions: Any,  # noqa: ANN401
+) -> dict[str, Any]:
+    query: dict[str, Any] = {
+        "only_fields": TASK_FIELDS,
+        "order_by": ["-created", "id"],
+        **conditions,
+    }
+    if project:
+        query |= {"project": [api.resolve_project(project)["id"]], "search_hidden": True}
+    if status:
+        query["status"] = [status]
+    if tags:
+        query["tags"] = tags
+    if not include_archived:
+        query["system_tags"] = ["-archived"]
+    return query
 
-    ``query_tasks`` returns a project *id* per task. We resolve names in a single
-    ``get_projects`` call rather than one lookup per task.
-    """
-    project_ids = {d.get("project") for d in task_dicts if d.get("project")}
-    if not project_ids:
-        return {}
+
+def _window(query: dict[str, Any], limit: int, offset: int) -> list[dict[str, Any]]:
+    """Fetch the rows from offset on. The server only knows whole pages, so an offset inside a page needs the page after it as well."""
+
+    def page(number: int) -> list[dict[str, Any]]:
+        return (
+            api.call("tasks.get_all_ex", page=number, page_size=limit, **query).get("tasks") or []
+        )
+
+    number, skip = divmod(offset, limit)
+    tasks = page(number)
+    if skip and len(tasks) == limit:
+        tasks += page(number + 1)
+    return tasks[skip : skip + limit]
+
+
+def _rows(tasks: list[dict[str, Any]], *fields: str) -> list[dict[str, Any]]:
+    rows = [
+        {
+            "id": t["id"],
+            "name": t.get("name"),
+            "status": t.get("status"),
+            "project": (t.get("project") or {}).get("name"),
+            "created": t.get("created"),
+            "tags": t.get("tags") or [],
+            "comment": insight.redact(t.get("comment") or ""),
+        }
+        for t in tasks
+    ]
+    return [{field: row[field] for field in fields} for row in rows]
+
+
+def _metrics(task: dict[str, Any]) -> dict[str, dict[str, dict[str, Any]]]:
+    """Exact values that the server keeps for every scalar, as {metric: {variant: values}}."""
+    found: dict[str, dict[str, dict[str, Any]]] = {}
+    for (metric, variant), event in sorted(insight._known_metrics(task).items()):  # noqa: SLF001
+        found.setdefault(metric, {})[variant] = {
+            "last_value": event.get("value"),
+            "min_value": event.get("min_value"),
+            "max_value": event.get("max_value"),
+            "iterations": event.get("count"),
+        }
+    return found
+
+
+def _task_models(task_id: str) -> dict[str, list[dict[str, Any]]]:
+    """Input and output models of an experiment."""
+    models = api.get_task(task_id).get("models") or {}
+    ids = {
+        side: [i for m in models.get(side) or [] if (i := api.ref_id(m.get("model")))]
+        for side in ("input", "output")
+    }
+    wanted = sorted({i for side in ids.values() for i in side})
+    known = {
+        m["id"]: {
+            "id": m["id"],
+            "name": m.get("name"),
+            "url": insight.redact(m.get("uri") or "") or None,
+            "framework": m.get("framework"),
+        }
+        for batch in api.chunks(wanted)
+        for m in api.fetch_all(
+            "models.get_all_ex",
+            "models",
+            len(batch),
+            id=batch,
+            only_fields=["id", "name", "uri", "framework"],
+            search_hidden=True,
+        )
+    }
+    return {side: [known[i] for i in found if i in known] for side, found in ids.items()}
+
+
+def _projects(**conditions: Any) -> list[dict[str, Any]]:  # noqa: ANN401
+    found = api.fetch_all(
+        "projects.get_all_ex",
+        "projects",
+        MAX_PROJECTS,
+        only_fields=["id", "name"],
+        order_by=["name"],
+        **conditions,
+    )
+    return [{"id": p["id"], "name": p["name"]} for p in found]
+
+
+@mcp.tool(annotations=READ_ONLY, tags={READ})
+def get_task_info(task_id: str) -> dict[str, Any]:
+    """Get the status, project, tags, type, comment and dates of an experiment. Use get_task_setup for its code and container, get_task_parameters for its hyperparameters."""
+    task = api.get_task(task_id)
+    project_id = api.ref_id(task.get("project"))
     return {
-        proj.id: proj.name
-        for proj in Task.get_projects()
-        if getattr(proj, "id", None) in project_ids
+        "id": task["id"],
+        "name": task["name"],
+        "status": task["status"],
+        "archived": "archived" in (task.get("system_tags") or []),
+        "project": api.project_names([project_id]).get(project_id or ""),
+        "created": task.get("created"),
+        "last_update": task.get("last_update"),
+        "tags": task.get("tags") or [],
+        "type": task.get("type"),
+        "comment": insight.redact(task.get("comment") or ""),
     }
 
 
-def _query_task_dicts(
-    project_name: str | None = None,
-    task_name: str | None = None,
-    tags: list[str] | None = None,
-    status: str | None = None,
-    any_pattern: str | None = None,
-    any_fields: tuple[str, ...] = ("name", "comment", "tags"),
-) -> list[dict[str, Any]]:
-    """Fetch fully hydrated task records in a single bulk backend call.
-
-    ``Task.query_tasks`` returns bare ID strings by default; with
-    ``additional_return_fields`` it returns a list of dicts with the requested
-    fields fetched in one bulk call. ``task_name``, ``status`` and ``any_pattern``
-    are all matched server-side so we never download every task just to filter
-    client-side. ``any_pattern`` is a regex matched against any of ``any_fields``.
-    """
-    task_filter: dict[str, Any] = {}
-    if status:
-        task_filter["status"] = [status]
-    if any_pattern:
-        task_filter["_any_"] = {"fields": list(any_fields), "pattern": any_pattern}
-    # ``additional_return_fields`` guarantees a list of dicts (one per task).
-    raw = cast(
-        "list[dict[str, Any]]",
-        Task.query_tasks(
-            project_name=project_name,
-            task_name=task_name,
-            tags=tags,
-            additional_return_fields=list(_TASK_FIELDS),
-            task_filter=task_filter or None,
+@mcp.tool(annotations=READ_ONLY, tags={READ})
+def list_tasks(
+    project_name: ProjectName = None,
+    status: Annotated[
+        str | None,
+        Field(
+            description="One of created (draft), queued, in_progress, stopped, failed, completed, published"
         ),
+    ] = None,
+    tags: Annotated[
+        list[str] | None,
+        Field(description="Experiments with any of these tags; prefix a tag with - to exclude it"),
+    ] = None,
+    limit: Limit = 100,
+    offset: Offset = 0,
+    include_archived: Archived = False,
+) -> list[dict[str, Any]]:
+    """List experiments, newest first, filtered by project, status and tags.
+
+    Experiments of subprojects are not included. Exactly limit rows means there may be more: call again with offset increased by limit.
+    """
+    query = _query(project_name, include_archived=include_archived, status=status, tags=tags)
+    return _rows(
+        _window(query, limit, offset), "id", "name", "status", "project", "created", "tags"
     )
-    project_names = _project_id_to_name(raw)
+
+
+@mcp.tool(annotations=READ_ONLY, tags={READ})
+def get_task_parameters(task_id: str) -> dict[str, Any]:
+    """Get the hyperparameters of an experiment, grouped by section."""
+    flat = {
+        f"{section}/{name}": insight.redact_value(f"{section}/{name}", str(item.get("value") or ""))
+        for section, items in (api.get_task(task_id).get("hyperparams") or {}).items()
+        for name, item in items.items()
+    }
+    return naive_nested_from_flat_dictionary(flat)
+
+
+@mcp.tool(annotations=READ_ONLY, tags={READ})
+def get_task_metrics(task_id: str) -> dict[str, Any]:
+    """Get the last, lowest and highest value of every scalar an experiment reported. Use get_scalar_series to see how one of them developed."""
+    return _metrics(api.get_tasks([task_id], ["last_metrics"])[0])
+
+
+@mcp.tool(annotations=READ_ONLY, tags={READ})
+def get_task_artifacts(task_id: str) -> dict[str, Any]:
+    """Get the artifacts of an experiment with their type, size, hash and download url."""
+    artifacts = (api.get_task(task_id).get("execution") or {}).get("artifacts") or []
+    return {
+        a["key"]: {
+            "type": a.get("type"),
+            "mode": a.get("mode"),
+            "url": insight.redact(a.get("uri") or "") or None,
+            "size": a.get("content_size"),
+            "hash": a.get("hash"),
+            "timestamp": datetime.fromtimestamp(a["timestamp"], UTC).isoformat()
+            if a.get("timestamp")
+            else None,
+        }
+        for a in artifacts
+    }
+
+
+@mcp.tool(annotations=READ_ONLY, tags={READ})
+def get_model_info(task_id: str) -> dict[str, Any]:
+    """Get the input and output models of an experiment."""
+    return _task_models(task_id)
+
+
+@mcp.tool(annotations=READ_ONLY, tags={READ})
+def list_models(project_name: ProjectName = None, limit: Limit = 200) -> list[dict[str, Any]]:
+    """List the registered models that are not archived, latest first, of one project or of all. Exactly limit rows means there may be more: name a project to narrow it down."""
+    conditions: dict[str, Any] = (
+        {"project": [api.resolve_project(project_name)["id"]], "search_hidden": True}
+        if project_name
+        else {}
+    )
+    models = api.fetch_all(
+        "models.get_all_ex",
+        "models",
+        limit,
+        only_fields=["id", "name", "project.name", "framework", "tags", "task"],
+        system_tags=["-archived"],
+        order_by=["-last_update"],
+        **conditions,
+    )
     return [
         {
-            "id": d.get("id"),
-            "name": d.get("name"),
-            "status": d.get("status"),
-            "type": d.get("type"),
-            "comment": d.get("comment") or "",
-            "created": str(d.get("created")) if d.get("created") is not None else None,
-            "project": project_names.get(d.get("project"), d.get("project")),
-            "tags": list(d.get("tags") or []),
+            "id": m["id"],
+            "name": m.get("name"),
+            "project": (m.get("project") or {}).get("name"),
+            "framework": m.get("framework"),
+            "tags": m.get("tags") or [],
+            "task_id": api.ref_id(m.get("task")),
         }
-        for d in raw
+        for m in models
     ]
 
 
-@mcp.tool()
-async def get_task_info(task_id: str) -> dict[str, Any]:
-    """Get ClearML task details, parameters, and status."""
-    try:
-        task = Task.get_task(task_id=task_id)
-        return {
-            "id": task.id,
-            "name": task.name,
-            "status": task.status,
-            "project": task.get_project_name(),
-            "created": str(task.data.created),
-            "last_update": str(task.data.last_update),
-            "tags": list(task.data.tags) if task.data.tags else [],
-            "type": task.task_type,
-            "comment": task.comment if hasattr(task, "comment") else None,
-        }
-    except Exception as e:
-        return {"error": f"Failed to get task info: {e!s}"}
+@mcp.tool(annotations=READ_ONLY, tags={READ})
+def get_model_artifacts(task_id: str) -> dict[str, Any]:
+    """Get the model files an experiment used and produced, with their download urls."""
+    return {f"{side}_models": models for side, models in _task_models(task_id).items()}
 
 
-@mcp.tool()
-async def list_tasks(
-    project_name: str | None = None,
-    status: str | None = None,
-    tags: list[str] | None = None,
+@mcp.tool(annotations=READ_ONLY, tags={READ})
+def find_project_by_pattern(pattern: str) -> list[dict[str, Any]]:
+    """Find projects whose name contains the text, ignoring case."""
+    return _projects(name=_contains(pattern))
+
+
+@mcp.tool(annotations=READ_ONLY, tags={READ})
+def find_experiment_in_project(
+    project_name: str, experiment_pattern: str, include_archived: Archived = False
 ) -> list[dict[str, Any]]:
-    """List ClearML tasks with filters."""
-    try:
-        tasks = _query_task_dicts(project_name=project_name, status=status, tags=tags)
-        return [
-            {
-                "id": t["id"],
-                "name": t["name"],
-                "status": t["status"],
-                "project": t["project"],
-                "created": t["created"],
-                "tags": t["tags"],
-            }
-            for t in tasks
-        ]
-    except Exception as e:
-        return [{"error": f"Failed to list tasks: {e!s}"}]
+    """Find the experiments of a project whose name contains the text, ignoring case."""
+    query = _query(
+        project_name, include_archived=include_archived, name=_contains(experiment_pattern)
+    )
+    tasks = api.fetch_all("tasks.get_all_ex", "tasks", MAX_COUNTED, **query)
+    return _rows(tasks, "id", "name", "status", "project", "created")
 
 
-@mcp.tool()
-async def get_task_parameters(task_id: str) -> dict[str, Any]:
-    """Get task hyperparameters and configuration."""
-    try:
-        task = Task.get_task(task_id=task_id)
-        return task.get_parameters_as_dict()
-    except Exception as e:
-        return {"error": f"Failed to get task parameters: {e!s}"}
+@mcp.tool(annotations=READ_ONLY, tags={READ})
+def list_projects() -> list[dict[str, Any]]:
+    """List all projects."""
+    return _projects()
 
 
-@mcp.tool()
-async def get_task_metrics(task_id: str) -> dict[str, Any]:
-    """Get task training metrics and scalars."""
-    try:
-        task = Task.get_task(task_id=task_id)
-        scalars = task.get_reported_scalars()
-
-        metrics = {}
-        for metric, variants in scalars.items():
-            metrics[metric] = {}
-            for variant, data in variants.items():
-                if data and "y" in data:
-                    metrics[metric][variant] = {
-                        "last_value": data["y"][-1] if data["y"] else None,
-                        "min_value": min(data["y"]) if data["y"] else None,
-                        "max_value": max(data["y"]) if data["y"] else None,
-                        "iterations": len(data["y"]),
-                    }
-        return metrics
-    except Exception as e:
-        return {"error": f"Failed to get task metrics: {e!s}"}
+@mcp.tool(annotations=READ_ONLY, tags={READ})
+def get_project_stats(project_name: str) -> dict[str, Any]:
+    """Count the experiments of a project by status and list their types. Subprojects are not included, and archived experiments are only counted."""
+    query = _query(project_name, include_archived=True) | {
+        "only_fields": ["id", "status", "type", "system_tags"]
+    }
+    everything = api.fetch_all("tasks.get_all_ex", "tasks", MAX_COUNTED, **query)
+    tasks = [t for t in everything if "archived" not in (t.get("system_tags") or [])]
+    status_counts: dict[str, int] = {}
+    for task in tasks:
+        status_counts[task["status"]] = status_counts.get(task["status"], 0) + 1
+    return {
+        "project_name": project_name,
+        "total_tasks": len(tasks),
+        "status_breakdown": status_counts,
+        "task_types": sorted({t["type"] for t in tasks if t.get("type")}),
+        "archived_tasks": len(everything) - len(tasks),
+    }
 
 
-@mcp.tool()
-async def get_task_artifacts(task_id: str) -> dict[str, Any]:
-    """Get task artifacts and outputs.
+@mcp.tool(annotations=READ_ONLY, tags={READ})
+def compare_tasks(
+    task_ids: list[str],
+    metrics: Annotated[
+        list[str] | None, Field(description="Metric names to compare, all when left out")
+    ] = None,
+) -> dict[str, Any]:
+    """Compare the last, lowest and highest metric values of experiments. Use diff_experiments to see what was set differently."""
+    return {
+        task["id"]: {
+            "name": task["name"],
+            "status": task["status"],
+            "metrics": {m: v for m, v in _metrics(task).items() if not metrics or m in metrics},
+        }
+        for task in api.get_tasks(task_ids, ["name", "status", "last_metrics"])
+    }
 
-    Only reads attributes the SDK's ``Artifact`` actually exposes (``url``,
-    ``size``, ``hash``, ``type``, ``mode``, ``timestamp``); there is no public
-    ``uri`` or ``content_type``, and touching one raises ``AttributeError`` that
-    the broad handler below would turn into a blanket failure for the whole task.
+
+@mcp.tool(annotations=READ_ONLY, tags={READ})
+def search_tasks(
+    query: Annotated[
+        str, Field(description="Text to find in the name, description or tags, ignoring case")
+    ],
+    project_name: ProjectName = None,
+    limit: Limit = 100,
+    offset: Offset = 0,
+    include_archived: Archived = False,
+) -> list[dict[str, Any]]:
+    """Search experiments by name, description or tag, newest first.
+
+    Exactly limit rows means there may be more: call again with offset increased by limit.
     """
-    try:
-        task = Task.get_task(task_id=task_id)
-        artifacts = task.artifacts
-
-        artifact_dict = {}
-        for key, artifact in artifacts.items():
-            artifact_dict[key] = {
-                "type": artifact.type,
-                "mode": artifact.mode,
-                "url": artifact.url,
-                "size": artifact.size,
-                "hash": artifact.hash,
-                "timestamp": str(artifact.timestamp) if hasattr(artifact, "timestamp") else None,
-            }
-        return artifact_dict
-    except Exception as e:
-        return {"error": f"Failed to get task artifacts: {e!s}"}
-
-
-@mcp.tool()
-async def get_model_info(task_id: str) -> dict[str, Any]:
-    """Get model metadata and configuration."""
-    try:
-        task = Task.get_task(task_id=task_id)
-        models = task.models
-
-        model_info = {"input": [], "output": []}
-
-        if models.get("input"):
-            for model in models["input"]:
-                model_info["input"].append(
-                    {
-                        "id": model.id,
-                        "name": model.name,
-                        "url": model.url,
-                        "framework": model.framework,
-                    },
-                )
-
-        if models.get("output"):
-            for model in models["output"]:
-                model_info["output"].append(
-                    {
-                        "id": model.id,
-                        "name": model.name,
-                        "url": model.url,
-                        "framework": model.framework,
-                    },
-                )
-
-        return model_info
-    except Exception as e:
-        return {"error": f"Failed to get model info: {e!s}"}
-
-
-@mcp.tool()
-async def list_models(project_name: str | None = None) -> list[dict[str, Any]]:
-    """List available models with filtering."""
-    try:
-        models = Model.query_models(project_name=project_name)
-        return [
-            {
-                "id": model.id,
-                "name": model.name,
-                "project": model.project,
-                "framework": model.framework,
-                "tags": list(model.tags) if model.tags else [],
-                "task_id": model.task,
-            }
-            for model in models
-        ]
-    except Exception as e:
-        return [{"error": f"Failed to list models: {e!s}"}]
-
-
-@mcp.tool()
-async def get_model_artifacts(task_id: str) -> dict[str, Any]:
-    """Get model files and download URLs."""
-    try:
-        task = Task.get_task(task_id=task_id)
-        models = task.models
-
-        artifacts = {"input_models": [], "output_models": []}
-
-        if models.get("input"):
-            for model in models["input"]:
-                artifacts["input_models"].append(
-                    {
-                        "id": model.id,
-                        "name": model.name,
-                        "url": model.url,
-                        "framework": model.framework,
-                    },
-                )
-
-        if models.get("output"):
-            for model in models["output"]:
-                artifacts["output_models"].append(
-                    {
-                        "id": model.id,
-                        "name": model.name,
-                        "url": model.url,
-                        "framework": model.framework,
-                    },
-                )
-
-        return artifacts
-    except Exception as e:
-        return {"error": f"Failed to get model artifacts: {e!s}"}
-
-
-@mcp.tool()
-async def find_project_by_pattern(pattern: str) -> list[dict[str, Any]]:
-    """Find ClearML projects by name pattern (case-insensitive)."""
-    try:
-        all_projects = Task.get_projects()
-        matching_projects = []
-
-        pattern_lower = pattern.lower()
-        for proj in all_projects:
-            if pattern_lower in proj.name.lower():
-                matching_projects.append(
-                    {
-                        "id": getattr(proj, "id", None),
-                        "name": proj.name,
-                    }
-                )
-
-        return matching_projects
-    except Exception as e:
-        return [{"error": f"Failed to find projects by pattern: {e!s}"}]
-
-
-@mcp.tool()
-async def find_experiment_in_project(
-    project_name: str, experiment_pattern: str
-) -> list[dict[str, Any]]:
-    """Find experiments in a specific project by name pattern."""
-    try:
-        # Match the pattern as a literal, case-insensitive substring server-side
-        # (ClearML treats task_name as a regex), so only matching tasks come back.
-        tasks = _query_task_dicts(
-            project_name=project_name, task_name=_literal_ci_regex(experiment_pattern)
-        )
-        return [
-            {
-                "id": t["id"],
-                "name": t["name"],
-                "status": t["status"],
-                "project": t["project"],
-                "created": t["created"],
-            }
-            for t in tasks
-        ]
-    except Exception as e:
-        return [{"error": f"Failed to find experiments: {e!s}"}]
-
-
-@mcp.tool()
-async def list_projects() -> list[dict[str, Any]]:
-    """List available ClearML projects."""
-    try:
-        projects = Task.get_projects()
-        return [
-            {
-                "id": proj.id if hasattr(proj, "id") else None,
-                "name": proj.name,
-            }
-            for proj in projects
-        ]
-    except Exception as e:
-        return [{"error": f"Failed to list projects: {e!s}"}]
-
-
-@mcp.tool()
-async def get_project_stats(project_name: str) -> dict[str, Any]:
-    """Get project statistics and task counts."""
-    try:
-        tasks = _query_task_dicts(project_name=project_name)
-
-        status_counts: dict[str, int] = {}
-        for task in tasks:
-            status = task["status"]
-            if status:
-                status_counts[status] = status_counts.get(status, 0) + 1
-
-        return {
-            "project_name": project_name,
-            "total_tasks": len(tasks),
-            "status_breakdown": status_counts,
-            "task_types": sorted({task["type"] for task in tasks if task["type"]}),
-        }
-    except Exception as e:
-        return {"error": f"Failed to get project stats: {e!s}"}
-
-
-@mcp.tool()
-async def compare_tasks(task_ids: list[str], metrics: list[str] | None = None) -> dict[str, Any]:
-    """Compare multiple tasks by metrics."""
-    try:
-        comparison = {}
-
-        for task_id in task_ids:
-            task = Task.get_task(task_id=task_id)
-            scalars = task.get_reported_scalars()
-
-            task_metrics = {"name": task.name, "status": task.status, "metrics": {}}
-
-            if metrics:
-                for metric in metrics:
-                    if metric in scalars:
-                        task_metrics["metrics"][metric] = {}
-                        for variant, data in scalars[metric].items():
-                            if data and "y" in data and data["y"]:
-                                task_metrics["metrics"][metric][variant] = {
-                                    "last_value": data["y"][-1],
-                                    "min_value": min(data["y"]),
-                                    "max_value": max(data["y"]),
-                                }
-            else:
-                for metric, variants in scalars.items():
-                    task_metrics["metrics"][metric] = {}
-                    for variant, data in variants.items():
-                        if data and "y" in data and data["y"]:
-                            task_metrics["metrics"][metric][variant] = {
-                                "last_value": data["y"][-1],
-                                "min_value": min(data["y"]),
-                                "max_value": max(data["y"]),
-                            }
-
-            comparison[task_id] = task_metrics
-
-        return comparison
-    except Exception as e:
-        return {"error": f"Failed to compare tasks: {e!s}"}
-
-
-@mcp.tool()
-async def search_tasks(query: str, project_name: str | None = None) -> list[dict[str, Any]]:
-    """Search tasks by name, tags, or description."""
-    try:
-        # Match the query as a literal substring (case-insensitive) against
-        # name/comment/tags server-side, so we never hydrate non-matching tasks.
-        tasks = _query_task_dicts(project_name=project_name, any_pattern=_literal_ci_regex(query))
-        return [
-            {
-                "id": t["id"],
-                "name": t["name"],
-                "status": t["status"],
-                "project": t["project"],
-                "created": t["created"],
-                "tags": t["tags"],
-                "comment": t["comment"],
-            }
-            for t in tasks
-        ]
-    except Exception as e:
-        return [{"error": f"Failed to search tasks: {e!s}"}]
+    conditions = _query(
+        project_name,
+        include_archived=include_archived,
+        _any_={"fields": ["name", "comment", "tags"], "pattern": _contains(query)},
+    )
+    return _rows(
+        _window(conditions, limit, offset),
+        "id",
+        "name",
+        "status",
+        "project",
+        "created",
+        "tags",
+        "comment",
+    )
 
 
 def main() -> None:
     """Entry point for uvx clearml-mcp."""
-    initialize_clearml_connection()
-    mcp.run(transport="stdio")
+    try:
+        apply_mode(mcp, get_mode())
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
+    # The first tool call opens the ClearML session. Connecting here would delay or prevent the start while a VPN is down.
+    mcp.run(transport="stdio", show_banner=False)
 
 
 if __name__ == "__main__":

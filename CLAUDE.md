@@ -1,125 +1,53 @@
 # ClearML MCP Server
 
-This project implements a Model Context Protocol (MCP) server for ClearML, enabling AI agents to interact with ClearML experiments, models, and projects.
+An MCP server (FastMCP 4, stdio) that lets an AI assistant read, run, organise and clean up ClearML. A fork of prassanna-ravishankar/clearml-mcp. [README.md](README.md) has the tools, modes and settings for users.
 
-## Project Overview
+## Layout
 
-The ClearML MCP server provides comprehensive tools for AI agents to:
-- Discover and analyze ML experiments
-- Compare model performance across tasks
-- Retrieve training metrics and artifacts
-- Search and filter projects and tasks
-- Get comprehensive model context and lineage
+| File in `src/clearml_mcp/` | Holds |
+|------|-------|
+| `server.py` | The `mcp` object, the instructions the assistant reads, access modes, tool annotations |
+| `api.py` | Every call to the ClearML API: session, paging, batches, resolving names to ids |
+| `selection.py` | Choosing experiments by filter, and the rules on what may be removed |
+| `plans.py` | Store of previewed changes |
+| `experiments.py`, `insight.py`, `data.py` | Create and run; logs, curves and comparisons; datasets, artifacts and models |
+| `organize.py`, `cleanup.py` | Reversible changes in bulk; deleting |
+| `clearml_mcp.py` | The 14 tools of version 0.3.0, imports of the other modules, `main()` |
 
-## Available Tools
+## Rules for a tool
 
-### Task Operations
-- `get_task_info(task_id)` - Get ClearML task details, parameters, and status
-- `list_tasks(project_name, status, tags)` - List ClearML tasks with filters
-- `get_task_parameters(task_id)` - Get task hyperparameters and configuration
-- `get_task_metrics(task_id)` - Get task training metrics and scalars
-- `get_task_artifacts(task_id)` - Get task artifacts and outputs
+- Tag it with exactly one of `READ`, `WRITE` or `DESTRUCTIVE` and give it the matching annotation. The modes work through these tags; `tests/test_tool_catalogue.py` checks them.
+- A tool that deletes only previews. It stores a plan with exact ids, and `apply_destructive_plan` checks the safeguards again before it deletes.
+- Report failures with `ToolError` and say what to do next. Never return a partial result as if it were complete.
+- Mask secrets with `insight.redact` or `redact_value` in anything that shows parameters, configuration, logs or diffs.
+- Keep output small: a limit, a count, and a word when something was cut.
+- List a new tool in the README. A test checks that too.
 
-### Model Operations
-- `get_model_info(task_id)` - Get model metadata and configuration
-- `list_models(project_name)` - List available models with filtering
-- `get_model_artifacts(task_id)` - Get model files and download URLs
+## Facts about the ClearML server that are easy to get wrong
 
-### Project Operations
-- `list_projects()` - List available ClearML projects
-- `get_project_stats(project_name)` - Get project statistics and task counts
+- The typed API of the SDK stops at version 2.23, so `api.call` sends raw requests.
+- The SDK repeats failed requests without end: on 503, on a bad certificate, on a lost connection. `api.BoundedSession` stops that. Wrap SDK code, such as `Dataset`, in `with api.sdk():`, otherwise `Unreachable` escapes, which is not an `Exception`.
+- `models.delete_many` deletes the files too unless `delete_external_artifacts` is false.
+- `force` lifts every check of a delete at once, so we repeat each check ourselves before sending it.
+- `projects.merge` stops half way when both sides have a subproject of the same name, and renames only two levels.
+- An artifact can be a mere link. Only a file below `<name>.<experiment id>/` was written by that experiment.
+- NaN is stored as 0, and `get_reported_scalars` gives averages. `last_metrics` has the exact values.
+- `*_many` endpoints answer 200 even when some items failed. Read `failed`.
+- An archived published task is deleted without `force`. Our own rules are the only safeguard.
+- Unknown project and queue names are created silently, so a typo makes a new project. Resolve names first.
+- Datasets and pipelines are tasks in hidden projects (`X/.datasets/...`). A project with no tasks is not necessarily empty.
+- `tasks.delete_artifacts` refuses completed tasks, so we edit the artifact list with `force`.
+- `projects.merge` leaves archived tasks behind, so we move those first.
+- With `delete_external_artifacts` the server deletes the files of kept models as well.
+- `models.create` publishes unless `ready` is false, and `models.publish_many` reads `publish_task`, not the documented `publish_tasks`.
 
-### Analysis Tools
-- `compare_tasks(task_ids, metrics)` - Compare multiple tasks by metrics
-- `search_tasks(query, project_name)` - Search tasks by name, tags, or description
+## Checks
 
-## Technical Details
-
-### Dependencies
-- fastmcp>=0.1.0
-- clearml>=1.16.0
-- pydantic>=2.0.0
-
-### Architecture
-- Built with FastMCP framework
-- Uses stdio transport for Claude Desktop integration
-- Leverages existing ~/clearml.conf for authentication
-- Implements JSON-RPC 2.0 protocol
-
-### Entry Point
-- Main executable: `clearml-mcp` (via uvx)
-- Main module: `src/clearml_mcp/clearml_mcp.py`
-
-## Usage
-
-### Prerequisites
-Users must have a configured `~/clearml.conf` file with:
-```
-[api]
-api_server = https://your-clearml-server.com
-access_key = your-access-key
-secret_key = your-secret-key
-```
-
-### Running the Server
 ```bash
-# Using uvx (no installation needed)
-uvx clearml-mcp
-
-# Verify clearml.conf works first
-clearml-task --help
+uv run pytest
+uv run ruff check . && uv run ruff format --check . && uv run ty check
+docker compose -f tests/integration/docker-compose.yml up -d
+uv run pytest -m integration tests
 ```
 
-### Claude Desktop Integration
-Add to Claude Desktop configuration:
-```json
-{
-  "mcpServers": {
-    "clearml": {
-      "command": "uvx",
-      "args": ["clearml-mcp"]
-    }
-  }
-}
-```
-
-## Development Commands
-
-### Testing
-```bash
-# Run tests (to be implemented)
-pytest tests/
-
-# Type checking (to be implemented)
-mypy src/clearml_mcp/
-```
-
-### Building
-```bash
-# Build package
-hatch build
-
-# Publish to PyPI
-hatch publish
-```
-
-## Implementation Status
-
-- [ ] Core MCP server with 12 tools
-- [ ] PyPI packaging
-- [ ] Claude Desktop integration
-- [ ] Documentation
-- [ ] Tests
-
-## Security Considerations
-
-- Validates task_id format before API calls
-- Uses existing clearml.conf for authentication
-- No credentials stored in code
-- Local-only usage (no remote server endpoints)
-
-## References
-
-- [MCP Quickstart](https://modelcontextprotocol.io/quickstart/server)
-- [ClearML SDK Documentation](https://clear.ml/docs/latest/docs/references/sdk/task)
-- [FastMCP Framework](https://github.com/jlowin/fastmcp)
+The integration tests create and delete data. They refuse any server that is not on localhost; keep it that way.

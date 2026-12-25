@@ -1,4 +1,12 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#     "smolagents[openai,mcp]>=1.26.2",
+#     "rich>=15.0.0",
+#     "python-dotenv>=1.2.4",
+# ]
+# ///
 """
 Quick Scalar Analysis Demo
 
@@ -7,8 +15,11 @@ Focus on analyzing realistic training patterns and convergence.
 """
 
 import os
+from pathlib import Path
 
 from mcp import StdioServerParameters
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 # Load environment variables from .env file
 try:
@@ -28,7 +39,9 @@ try:
     from rich.panel import Panel
     from smolagents import CodeAgent, MCPClient, OpenAIServerModel
 except ImportError:
-    print("❌ Required packages not found. Install with: uv sync --group examples")
+    print(
+        "❌ Required packages not found. Run this file with: uv run examples/04_quick_scalar_demo.py"
+    )
     raise
 
 console = Console()
@@ -45,16 +58,16 @@ def quick_scalar_analysis():
     )
 
     model = OpenAIServerModel(
-        model_id="gemini-2.0-flash",
+        model_id="gemini-3.8-flash",
         api_base="https://generativelanguage.googleapis.com/v1beta/openai/",
         api_key=GEMINI_API_KEY,
         temperature=0.1,
     )
 
     clearml_server_params = StdioServerParameters(
-        command="python",
-        args=["-m", "clearml_mcp.clearml_mcp"],
-        env=os.environ,
+        command="uv",
+        args=["run", "--project", str(REPO_ROOT), "clearml-mcp"],
+        env={**os.environ, "CLEARML_MCP_MODE": "read"},
     )
 
     # Quick scalar analysis scenario
