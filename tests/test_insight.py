@@ -273,6 +273,40 @@ class TestTaskLog:
         assert log["searched_lines"] == 7
         assert log["searched_whole_log"]
 
+    def test_a_name_that_contains_error_is_not_an_error(self, fake_api, tasks):
+        """Installing packages and printing settings would bury the real cause."""
+        tasks()
+        names = [
+            "Unpacking liberror-perl (0.17029-1) ...",
+            "Preparing to unpack .../46-liberror-perl_0.17029-1_all.deb ...",
+            "Setting up liberror-perl:amd64 (0.17029-1) ...",
+            "- exceptiongroup==1.1.1",
+            "Successfully installed better-exceptions-0.3.3 exceptiongroup-1.1.1",
+            "sdk.network.iteration.max_retries_on_server_error = 5",
+        ]
+        errors = [
+            "ERROR Load Model",
+            "error: subprocess-exited-with-error",
+            "ERROR: Failed building wheel for liberror-perl",
+            "terminate called after throwing an instance of 'std::runtime_error'",
+            "RuntimeError: CUDA_ERROR_OUT_OF_MEMORY",
+            "cuda-error: device lost",
+            "last_error = disk is full",
+            "ExceptionGroup: 2 sub-exceptions",
+            "oom-kill:constraint=CONSTRAINT_MEMCG",
+        ]
+        self._serve(fake_api, [*names, *errors])
+
+        assert insight.get_task_log(A, errors_only=True)["lines"] == errors
+
+    def test_terminal_codes_are_removed(self, fake_api, tasks):
+        """They cost tokens, and one in front of a word hid it from the filter."""
+        tasks()
+        self._serve(fake_api, ["\x1b[1A\x1b[2K\x1b[31mfailed to start\x1b[0m", "\x1b[32mepoch 1"])
+
+        assert insight.get_task_log(A)["lines"] == ["failed to start", "epoch 1"]
+        assert insight.get_task_log(A, errors_only=True)["lines"] == ["failed to start"]
+
     def test_a_filter_searches_back_until_the_bound(self, fake_api, tasks, monkeypatch):
         """The agent must know that an empty result does not cover the whole log."""
         monkeypatch.setattr(insight, "LOG_BATCH", 10)

@@ -374,6 +374,14 @@ def _queue_name(queue_id: str) -> str:
 _ERROR = re.compile(
     r"(?i)error|exception|traceback|critical|fatal|\bfail(?:ed|ure)?\b|out of memory|\boom\b|\bkilled\b|segmentation fault|core dumped|no space left"
 )
+# Names that only contain such a word: packages (liberror-perl, exceptiongroup) and settings with a plain value (max_retries_on_server_error = 5). "cuda-error: lost" is a message and stays.
+_ERROR_IN_NAME = re.compile(
+    r"(?<![\w-])(?=[\w.-]*(?:error|exception))[a-z0-9_.]+(?:-[a-z0-9_.]+)++(?!:(?:\s|$))"
+    r"|\bexceptiongroup\b(?!\.)"
+    r"|(?<![\w.])(?=[\w.]*(?:error|exception))[a-z0-9.]*_[a-z0-9_.]*+\s*=\s*(?:-?\d[\d.]*|(?i:true|false|none|null))\s*$"
+)
+# Colours and cursor movements of a terminal.
+_TERMINAL_CODE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
 def _error_lines(lines: list[str]) -> list[int]:
@@ -388,7 +396,7 @@ def _error_lines(lines: list[str]) -> list[int]:
             in_traceback = False
             found.append(index)
             continue
-        if in_traceback or _ERROR.search(line):
+        if in_traceback or _ERROR.search(_ERROR_IN_NAME.sub("", line)):
             found.append(index)
     return found
 
@@ -397,7 +405,9 @@ def _log_lines(events: list[Data]) -> list[str]:
     """Console lines in the order they were written. Progress bars overwrite their line, so only the last state of it is kept."""
     # Several events can have the same timestamp: @timestamp says which batch reached the server first, and within a batch the server keeps the writing order, which a stable sort preserves.
     ordered = sorted(events, key=lambda event: (event["timestamp"], event.get("@timestamp") or ""))
-    lines = [line for event in ordered for line in redact(event.get("msg") or "").split("\n")]
+    # The codes go first, because one in the middle of a word would hide a secret or an error.
+    texts = [_TERMINAL_CODE.sub("", event.get("msg") or "") for event in ordered]
+    lines = [line for text in texts for line in redact(text).split("\n")]
     states = [line.rstrip("\r").rsplit("\r", 1)[-1].rstrip() for line in lines]
     return [_cut(line, MAX_LOG_LINE).replace("\n", " ") for line in states if line]
 
