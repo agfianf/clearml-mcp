@@ -29,7 +29,7 @@ This project uses **behavioral (black-box) testing** instead of white-box testin
 - Coverage should come from testing **all public API paths**, not from testing internals
 
 ## Test Structure
-Tests are organized in [tests/test_clearml_mcp.py](mdc:tests/test_clearml_mcp.py) with:
+Unit tests are in `tests/` (the original read tools in [tests/test_clearml_mcp.py](mdc:tests/test_clearml_mcp.py)), and tests against a real local ClearML server are in `tests/integration/`, marked `integration`. They use:
 - Comprehensive mocking of external dependencies (ClearML API)
 - Behavioral verification of all public functions
 - Edge case and error condition testing

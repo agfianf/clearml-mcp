@@ -1,0 +1,57 @@
+
+x-api-env: &apienv
+  CLEARML_ELASTIC_SERVICE_HOST: elasticsearch
+  CLEARML_ELASTIC_SERVICE_PORT: 9200
+  CLEARML_MONGODB_SERVICE_HOST: mongo
+  CLEARML_MONGODB_SERVICE_PORT: 27017
+  CLEARML_REDIS_SERVICE_HOST: redis
+  CLEARML_REDIS_SERVICE_PORT: 6379
+  CLEARML__services__async_urls_delete__enabled: "true"
+  CLEARML__services__async_urls_delete__fileserver__url_prefixes: "[http://127.0.0.1:58081]"
+services:
+  apiserver:
+    command: [apiserver]
+    image: clearml/server:${CLEARML_SERVER_VERSION:-2.6.0}
+    depends_on: [redis, mongo, elasticsearch, fileserver]
+    environment:
+      <<: *apienv
+      CLEARML_SERVER_DEPLOYMENT_TYPE: linux
+    ports: ["127.0.0.1:58008:8008"]
+  elasticsearch:
+    image: elasticsearch:8.19.9
+    environment:
+      ES_JAVA_OPTS: "-Xms512m -Xmx512m"
+      cluster.name: clearml
+      discovery.type: single-node
+      cluster.routing.allocation.disk.watermark.low: 500mb
+      cluster.routing.allocation.disk.watermark.high: 500mb
+      cluster.routing.allocation.disk.watermark.flood_stage: 500mb
+      xpack.security.enabled: "false"
+      xpack.ml.enabled: "false"
+      node.name: clearml
+    mem_limit: 1200m
+  fileserver:
+    command: [fileserver]
+    image: clearml/server:${CLEARML_SERVER_VERSION:-2.6.0}
+    environment:
+      CLEARML__fileserver__delete__allow_batch: "true"
+    ports: ["127.0.0.1:58081:8081"]
+    restart: on-failure
+  s3:
+    image: adobe/s3mock:5.2.3
+    ports: ["127.0.0.1:59000:9090"]
+  mongo:
+    image: mongo:8.0.15
+    command: --wiredTigerCacheSizeGB 0.25
+    mem_limit: 600m
+  redis:
+    image: redis:8-alpine
+  async_delete:
+    image: clearml/server:${CLEARML_SERVER_VERSION:-2.6.0}
+    depends_on: [apiserver]
+    restart: on-failure
+    tmpfs: [/var/log/clearml]
+    environment:
+      <<: *apienv
+      PYTHONPATH: /opt/clearml/apiserver
+    entrypoint: [python3, -m, jobs.async_urls_delete, --fileserver-host, "http://fileserver:8081"]

@@ -1,4 +1,12 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#     "smolagents[openai,mcp]>=1.26.2",
+#     "rich>=15.0.0",
+#     "python-dotenv>=1.2.4",
+# ]
+# ///
 """
 Simple ClearML Analysis Example with Smolagents
 
@@ -7,8 +15,11 @@ and Gemini to analyze ML experiments.
 """
 
 import os
+from pathlib import Path
 
 from mcp import StdioServerParameters
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 # Load environment variables from .env file
 try:
@@ -23,10 +34,7 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 if not GEMINI_API_KEY:
     raise ValueError("GEMINI_API_KEY environment variable not set")
 
-os.environ["GOOGLE_API_KEY"] = GEMINI_API_KEY
-
-from smolagents import CodeAgent, MCPClient
-from smolagents.models import GeminiModel
+from smolagents import CodeAgent, MCPClient, OpenAIServerModel
 
 
 def main():
@@ -35,15 +43,17 @@ def main():
     print("=" * 40)
 
     # Initialize Gemini model
-    model = GeminiModel(
-        model_id="gemini-1.5-flash",
+    model = OpenAIServerModel(
+        model_id="gemini-3.8-flash",
+        api_base="https://generativelanguage.googleapis.com/v1beta/openai/",
         api_key=GEMINI_API_KEY,
     )
 
     # Configure ClearML MCP server
     clearml_server_params = StdioServerParameters(
-        command="uvx",
-        args=["clearml-mcp"],
+        command="uv",
+        args=["run", "--project", str(REPO_ROOT), "clearml-mcp"],
+        env={**os.environ, "CLEARML_MCP_MODE": "read"},
     )
 
     # Connect to ClearML MCP server and create agent
@@ -51,7 +61,7 @@ def main():
         agent = CodeAgent(
             tools=tools,
             model=model,
-            add_base_tools=True,
+            add_base_tools=False,
         )
 
         # Simple analysis query

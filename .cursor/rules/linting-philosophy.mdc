@@ -11,12 +11,13 @@ alwaysApply: true
 ## Configuration Structure
 Linting rules are configured in [pyproject.toml](mdc:pyproject.toml) `[tool.ruff.lint]` section:
 
-### Global Ignores (11 rules)
+### Global Ignores
 Only **truly global style choices** that apply project-wide:
 - Exception handling style: `TRY003`, `EM101`, `EM102`, `B904`, `TRY300`, `BLE001`
 - Docstring formatting consistency: `D203`, `D205`, `D212`, `D400`, `D407`, `D415`
 - Import/typing consistency: `UP035`, `RUF013`, `COM812`
 - Build/maintenance: `CPY`, `ERA`, `W293`
+- Prose is never hard-wrapped: `E501`, `W505` (the formatter still wraps code)
 
 ### File-Level Ignores (per-file-ignores)
 
@@ -34,6 +35,9 @@ Only **truly global style choices** that apply project-wide:
 - `F401` - Unused imports (examples may import for demonstration)
 - `ANN*`, `D*` - Relaxed typing and documentation
 - `BLE001` - Broad exception handling (simplified examples)
+
+#### Tool Modules (`src/clearml_mcp/*.py`)
+- `PLR0913`, `PLR0917` - A tool's parameters are its interface, so many arguments are expected
 
 #### Main Source (`src/clearml_mcp/clearml_mcp.py`)
 **4 specific ignores** for legitimate architectural needs:
